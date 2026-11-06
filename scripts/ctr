@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Run a command inside the project container with the repo bind-mounted.
+#   scripts/ctr npm ci
+#   scripts/ctr npm test
+# Pass secrets for the local runner with -e style env forwarding, e.g.
+#   CTR_ENV="CANVAS_TOKEN CANVAS_BASE_URL" scripts/ctr npm run local -- --course 123 --out out/backups
+set -euo pipefail
+cd "$(dirname "$0")/.."
+IMAGE=canvas-exporter-dev:latest
+if ! container image inspect "$IMAGE" >/dev/null 2>&1; then
+  container build -t "$IMAGE" -f Containerfile . >&2
+fi
+# The default resolver (gateway) does not answer on some hosts; override with CTR_DNS.
+args=(--rm -v "$PWD":/app -w /app --dns "${CTR_DNS:-1.1.1.1}")
+# Forward named variables from the host environment without putting values on the command line.
+for name in ${CTR_ENV:-}; do args+=(-e "$name"); done
+[[ -t 0 && -t 1 ]] && args+=(-it)
+exec container run "${args[@]}" "$IMAGE" "$@"

@@ -1,0 +1,16 @@
+{
+  "version": "2.0",
+  "functionTimeout": "02:00:00",
+  "extensions": {
+    "queues": {
+      "batchSize": 4,
+      "newBatchThreshold": 0,
+      "maxDequeueCount": 5,
+      "visibilityTimeout": "00:02:00",
+      "messageEncoding": "none"
+    }
+  },
+  "logging": {
+    "logLevel": { "default": "Information", "Host.Results": "Error", "Function": "Information" }
+  }
+}

@@ -1,0 +1,7 @@
+node_modules/
+dist/
+out/
+*.imscc
+local.settings.json
+.env
+.DS_Store
