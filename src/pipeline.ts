@@ -1,0 +1,190 @@
+// The export pipeline, independent of Azure: every dependency is injected so
+// the same code runs in Functions, in the local runner, and in tests.
+//
+//   schedule  -> one `start` job per course (staggered)
+//   start     -> POST content export, enqueue `poll`
+//   poll      -> check export; re-enqueue with backoff, or enqueue `transfer`
+//   transfer  -> stream .imscc into each teacher's Shared Drive, prune old copies
+
+import type { CanvasApi } from './canvas.js';
+import type { PipelineConfig } from './config.js';
+import { teacherEmail } from './identity.js';
+import { courseFolderPath, courseRef, exportFileName, type CourseRef } from './names.js';
+import type { JobQueue } from './queue.js';
+import type { BackupSink, Recipient } from './sink.js';
+import type { StateStore } from './state.js';
+
+export type Job =
+  | { stage: 'start'; runId: string; course: CourseRef }
+  | { stage: 'poll'; runId: string; course: CourseRef; exportId: number; startedAt: string; attempt: number }
+  | { stage: 'transfer'; runId: string; course: CourseRef; exportId: number };
+
+export interface Logger {
+  info(msg: string, data?: Record<string, unknown>): void;
+  warn(msg: string, data?: Record<string, unknown>): void;
+  error(msg: string, data?: Record<string, unknown>): void;
+}
+
+export interface PipelineDeps {
+  canvas: CanvasApi;
+  sink: BackupSink;
+  queue: JobQueue;
+  state: StateStore;
+  config: PipelineConfig;
+  /** Google Workspace domain used to build recipient addresses. */
+  domain: string;
+  now: () => Date;
+  log: Logger;
+}
+
+export function newRunId(now: Date): string {
+  return now.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+}
+
+/** Enqueue a `start` job per published course in the given terms; returns the count. */
+export async function scheduleRun(deps: PipelineDeps, accountId: string, termIds: string[], runId: string): Promise<number> {
+  let n = 0;
+  for (const termId of termIds) {
+    for await (const c of deps.canvas.listCourses(accountId, termId)) {
+      const delay = Math.floor(n / deps.config.startsPerMinute) * 60;
+      await deps.queue.send({ stage: 'start', runId, course: courseRef(c) }, delay);
+      n++;
+    }
+  }
+  deps.log.info('scheduled course exports', { runId, courses: n, terms: termIds.length });
+  return n;
+}
+
+export async function handleJob(job: Job, deps: PipelineDeps): Promise<void> {
+  switch (job.stage) {
+    case 'start':
+      return start(job, deps);
+    case 'poll':
+      return poll(job, deps);
+    case 'transfer':
+      return transfer(job, deps);
+  }
+}
+
+async function start(job: Extract<Job, { stage: 'start' }>, deps: PipelineDeps): Promise<void> {
+  const exp = await deps.canvas.startExport(job.course.id);
+  await deps.state.recordRun({ courseId: job.course.id, runId: job.runId, status: 'started', exportId: exp.id });
+  deps.log.info('export started', { courseId: job.course.id, exportId: exp.id });
+  await deps.queue.send(
+    { stage: 'poll', runId: job.runId, course: job.course, exportId: exp.id, startedAt: deps.now().toISOString(), attempt: 0 },
+    deps.config.pollInitialDelaySec,
+  );
+}
+
+async function poll(job: Extract<Job, { stage: 'poll' }>, deps: PipelineDeps): Promise<void> {
+  const exp = await deps.canvas.getExport(job.course.id, job.exportId);
+  const base = { courseId: job.course.id, runId: job.runId, exportId: job.exportId };
+  if (exp.workflow_state === 'exported') {
+    await deps.state.recordRun({ ...base, status: 'exported' });
+    await deps.queue.send({ stage: 'transfer', runId: job.runId, course: job.course, exportId: job.exportId });
+    return;
+  }
+  if (exp.workflow_state === 'failed') {
+    await deps.state.recordRun({ ...base, status: 'failed', detail: 'Canvas reported the export as failed' });
+    deps.log.warn('export failed in Canvas', base);
+    return;
+  }
+  const elapsed = (deps.now().getTime() - Date.parse(job.startedAt)) / 1000;
+  if (elapsed > deps.config.exportTimeoutSec) {
+    await deps.state.recordRun({ ...base, status: 'timeout', detail: `still ${exp.workflow_state} after ${Math.round(elapsed)}s` });
+    deps.log.warn('export timed out', { ...base, state: exp.workflow_state });
+    return;
+  }
+  const delay = Math.min(deps.config.pollMaxDelaySec, deps.config.pollInitialDelaySec * 2 ** Math.min(job.attempt + 1, 10));
+  await deps.queue.send({ ...job, attempt: job.attempt + 1 }, delay);
+}
+
+async function transfer(job: Extract<Job, { stage: 'transfer' }>, deps: PipelineDeps): Promise<void> {
+  const { course, exportId } = job;
+  const base = { courseId: course.id, runId: job.runId, exportId };
+
+  // Recipients first: no point downloading for a course with nobody to give it to.
+  const recipients: Recipient[] = [];
+  for (const t of await deps.canvas.listTeachers(course.id)) {
+    const m = teacherEmail(t.loginId, deps.domain);
+    if (m.ok) recipients.push({ canvasUserId: t.userId, name: t.name, email: m.email });
+    else deps.log.warn('teacher skipped', { courseId: course.id, canvasUserId: t.userId, reason: m.reason });
+  }
+  if (!recipients.length) {
+    await deps.state.recordRun({ ...base, status: 'no-recipients', detail: 'no teacher could be mapped to a Google account' });
+    return;
+  }
+
+  // Fresh export record: attachment URLs are short-lived signed links.
+  const exp = await deps.canvas.getExport(course.id, exportId);
+  if (exp.workflow_state !== 'exported' || !exp.attachment?.url) throw new Error(`export ${exportId} has no downloadable attachment`);
+  const name = exportFileName(exportId, exp.created_at ? new Date(exp.created_at) : deps.now());
+  const meta = { courseId: course.id, exportId, size: exp.attachment.size };
+  const path = courseFolderPath(course);
+
+  const targets: { r: Recipient; space: string; folder: string; existing?: string }[] = [];
+  for (const r of recipients) {
+    const space = await deps.sink.prepare(r);
+    const folder = await deps.sink.ensureFolder(space, path);
+    targets.push({ r, space, folder, existing: await deps.sink.findExport(space, folder, exportId) });
+  }
+
+  // Download once (or reuse a copy stored by an earlier, interrupted attempt), then copy server-side.
+  let sourceId = targets.find((t) => t.existing)?.existing;
+  let bytes: number | undefined;
+  let sha256: string | undefined;
+  if (!sourceId) {
+    const first = targets[0]!;
+    const dl = await deps.canvas.openDownload(exp.attachment.url);
+    const check = zipTrailerCheck();
+    const stored = await deps.sink.upload(first.space, first.folder, name, dl.body.pipeThrough(check.stream), { ...meta, size: dl.size ?? meta.size });
+    const expected = dl.size ?? exp.attachment.size;
+    const problem = !check.isZip() ? 'download is not a ZIP archive' : expected && stored.size !== expected ? `size ${stored.size} != expected ${expected}` : undefined;
+    if (problem) {
+      await deps.sink.discard(first.space, stored.id).catch(() => {});
+      throw new Error(`export ${exportId}: ${problem}`);
+    }
+    first.existing = sourceId = stored.id;
+    bytes = stored.size;
+    sha256 = stored.sha256;
+  }
+  for (const t of targets) {
+    if (!t.existing) t.existing = await deps.sink.copy(sourceId, t.space, t.folder, name, meta);
+  }
+
+  let pruned = 0;
+  for (const t of targets) pruned += await deps.sink.prune(t.space, t.folder, deps.config.retention);
+
+  await deps.state.recordRun({ ...base, status: 'stored', bytes, sha256, recipients: recipients.map((r) => r.email) });
+  deps.log.info('export stored', { ...base, recipients: recipients.length, bytes, pruned });
+}
+
+/**
+ * Pass-through stream that remembers the tail of the data and reports whether it
+ * ends with a ZIP end-of-central-directory record (within the last 64 KiB + 22 bytes).
+ */
+export function zipTrailerCheck(): { stream: TransformStream<Uint8Array, Uint8Array>; isZip(): boolean } {
+  const WINDOW = 0xffff + 22;
+  let tail: Uint8Array[] = [];
+  let tailLen = 0;
+  let seen = false;
+  const stream = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, ctl) {
+      tail.push(chunk);
+      tailLen += chunk.length;
+      while (tail.length > 1 && tailLen - tail[0]!.length >= WINDOW) tailLen -= tail.shift()!.length;
+      ctl.enqueue(chunk);
+    },
+    flush() {
+      const buf = Buffer.concat(tail);
+      for (let i = buf.length - 22; i >= Math.max(0, buf.length - WINDOW); i--) {
+        if (buf.readUInt32LE(i) === 0x06054b50) {
+          seen = true;
+          break;
+        }
+      }
+      tail = [];
+    },
+  });
+  return { stream, isZip: () => seen };
+}
