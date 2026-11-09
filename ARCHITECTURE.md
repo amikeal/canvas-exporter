@@ -508,6 +508,7 @@ Commit messages carry detailed rationale; `git log` is worth reading.
 
 - Separate repo; no code shared. It parses `.imscc` (IMS CC 1.1 + Canvas extensions, QTI 1.2
   including New Quizzes) entirely client-side with a strict CSP.
-- **Outstanding at handoff:** the live Netlify deployment was built before a fix that stopped
-  showing New Quizzes fill-in-the-blank **answers** in the rendered quiz. The fix is in its
-  `main` branch; the site needs its `dist/` redeployed.
+- Live at https://canvas-reader.netlify.app, redeployed on 2026-11-09 to match its `main`
+  (including the New Quizzes answer-leak fix). It updates by hand only. Its own
+  [ARCHITECTURE.md](https://github.com/amikeal/canvas-reader/blob/main/ARCHITECTURE.md) is the
+  design record for the reader.
