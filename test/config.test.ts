@@ -18,6 +18,12 @@ describe('config', () => {
     expect(() => loadCanvasConfig({ CANVAS_BASE_URL: 'https://c.example.edu' })).toThrow(/Missing Canvas credentials/);
   });
 
+  it('supports keyless Drive auth via the service account, with no Google secrets', () => {
+    expect(loadGoogleConfig(googleEnv).auth).toEqual({ kind: 'refresh-token', clientId: 'id', clientSecret: 's', refreshToken: 'r' });
+    expect(loadGoogleConfig({ GOOGLE_DOMAIN: 'example.edu', GOOGLE_AUTH_MODE: 'service-account' }).auth).toEqual({ kind: 'service-account' });
+    expect(() => loadGoogleConfig({ GOOGLE_DOMAIN: 'example.edu', GOOGLE_AUTH_MODE: 'impersonate' })).toThrow(ConfigError);
+  });
+
   it('refuses to send the Canvas token over plain HTTP', () => {
     expect(() => loadCanvasConfig({ ...canvasEnv, CANVAS_BASE_URL: 'http://canvas.example.edu' })).toThrow(ConfigError);
   });

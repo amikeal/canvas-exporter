@@ -17,12 +17,18 @@ export interface CanvasConfig {
   termIds: string[];
 }
 
+/**
+ * How the service authenticates to Drive:
+ * - refresh-token: the robot Workspace user's OAuth refresh token (a stored secret).
+ * - service-account: the runtime service account's own short-lived tokens; no
+ *   Google secret at all, if that account can manage the Shared Drives (see README).
+ */
+export type GoogleAuthConfig = { kind: 'refresh-token'; clientId: string; clientSecret: string; refreshToken: string } | { kind: 'service-account' };
+
 export interface GoogleConfig {
   /** Institution Workspace domain; sharing is only ever granted inside it. */
   domain: string;
-  clientId: string;
-  clientSecret: string;
-  refreshToken: string;
+  auth: GoogleAuthConfig;
   drivePrefix: string;
   notifyInstructors: boolean;
 }
@@ -117,14 +123,17 @@ export function loadCanvasConfig(env: Env = process.env): CanvasConfig {
 }
 
 export function loadGoogleConfig(env: Env = process.env): GoogleConfig {
-  const v = required(env, ['GOOGLE_DOMAIN', 'GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'GOOGLE_REFRESH_TOKEN']);
+  const mode = env.GOOGLE_AUTH_MODE?.trim() || 'refresh-token';
+  if (mode !== 'refresh-token' && mode !== 'service-account') throw new ConfigError('GOOGLE_AUTH_MODE must be refresh-token or service-account');
+  const v = required(env, mode === 'refresh-token' ? ['GOOGLE_DOMAIN', 'GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'GOOGLE_REFRESH_TOKEN'] : ['GOOGLE_DOMAIN']);
   const domain = v.GOOGLE_DOMAIN!.toLowerCase();
   if (!/^(?=.{3,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(domain)) throw new ConfigError('GOOGLE_DOMAIN is not a valid domain');
   return {
     domain,
-    clientId: v.GOOGLE_CLIENT_ID!,
-    clientSecret: v.GOOGLE_CLIENT_SECRET!,
-    refreshToken: v.GOOGLE_REFRESH_TOKEN!,
+    auth:
+      mode === 'refresh-token'
+        ? { kind: 'refresh-token', clientId: v.GOOGLE_CLIENT_ID!, clientSecret: v.GOOGLE_CLIENT_SECRET!, refreshToken: v.GOOGLE_REFRESH_TOKEN! }
+        : { kind: 'service-account' },
     drivePrefix: env.DRIVE_NAME_PREFIX?.trim() || 'Canvas Backups',
     notifyInstructors: env.NOTIFY_INSTRUCTORS === 'true',
   };

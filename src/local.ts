@@ -10,7 +10,8 @@
 import { parseArgs } from 'node:util';
 import { CanvasClient, canvasTokenProvider } from './canvas.js';
 import { loadCanvasConfig, loadGoogleConfig, loadPipelineConfig } from './config.js';
-import { DriveClient, GoogleAuth } from './google.js';
+import { driveTokens } from './adc.js';
+import { DriveClient } from './google.js';
 import { defaultHttpDeps } from './http.js';
 import { courseRef } from './names.js';
 import { handleJob, newRunId, type Logger, type PipelineDeps } from './pipeline.js';
@@ -41,7 +42,7 @@ let domain: string;
 if (values.drive) {
   const g = loadGoogleConfig();
   domain = g.domain;
-  sink = new DriveSink(new DriveClient(new GoogleAuth(g, http), http), state, { prefix: g.drivePrefix, notify: g.notifyInstructors });
+  sink = new DriveSink(new DriveClient(driveTokens(g.auth, http), http), state, { prefix: g.drivePrefix, notify: g.notifyInstructors });
 } else {
   domain = process.env.GOOGLE_DOMAIN?.trim().toLowerCase() || 'example.edu';
   sink = new LocalSink(values.out!);

@@ -3,17 +3,15 @@
 // variables that Cloud Run fills from Secret Manager.
 
 import { Firestore } from '@google-cloud/firestore';
-import { GoogleAuth as ApplicationDefaultAuth } from 'google-auth-library';
 import { CanvasClient, canvasTokenProvider } from './canvas.js';
 import { loadCanvasConfig, loadGcpConfig, loadGoogleConfig, loadPipelineConfig, type CanvasConfig } from './config.js';
-import { DriveClient, GoogleAuth } from './google.js';
+import { adcTokens, CLOUD_PLATFORM_SCOPE, driveTokens } from './adc.js';
+import { DriveClient } from './google.js';
 import { defaultHttpDeps } from './http.js';
 import type { Logger, PipelineDeps } from './pipeline.js';
 import { CloudTasksQueue } from './queue.js';
 import { DriveSink } from './sink.js';
 import { FirestoreState } from './state.js';
-
-const CLOUD_PLATFORM = 'https://www.googleapis.com/auth/cloud-platform';
 
 export interface Runtime {
   deps: Omit<PipelineDeps, 'log'>;
@@ -30,14 +28,9 @@ export function gcpRuntime(env: Record<string, string | undefined> = process.env
   const gcp = loadGcpConfig(env);
   const http = defaultHttpDeps();
 
-  const adc = new ApplicationDefaultAuth({ scopes: [CLOUD_PLATFORM] });
-  const cloudToken = async () => {
-    const t = await adc.getAccessToken();
-    if (!t) throw new Error('no access token from application default credentials');
-    return t;
-  };
+  const cloud = adcTokens([CLOUD_PLATFORM_SCOPE]);
   const state = new FirestoreState(new Firestore({ projectId: gcp.project, databaseId: gcp.firestoreDatabase }));
-  const drive = new DriveClient(new GoogleAuth(google, http), http);
+  const drive = new DriveClient(driveTokens(google.auth, http), http);
   const queue = new CloudTasksQueue(
     {
       project: gcp.project,
@@ -49,7 +42,7 @@ export function gcpRuntime(env: Record<string, string | undefined> = process.env
       audience: gcp.audience,
       dispatchDeadlineSec: gcp.dispatchDeadlineSec,
     },
-    cloudToken,
+    () => cloud.token(),
     http,
   );
   return {

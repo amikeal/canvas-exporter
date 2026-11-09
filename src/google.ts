@@ -1,6 +1,6 @@
-// Google OAuth (refresh token of the dedicated robot Workspace user) and a small
-// Drive v3 client. No domain-wide delegation: everything happens as the robot,
-// which owns/organizes the backup Shared Drives.
+// Google OAuth (refresh token of the dedicated robot Workspace user, or the service
+// account via src/adc.ts) and a small Drive v3 client. No domain-wide delegation:
+// everything happens as that one identity, which organizes the backup Shared Drives.
 
 import { createHash } from 'node:crypto';
 import { expectOk, fetchWithRetry, HttpError, type HttpDeps } from './http.js';
@@ -10,7 +10,13 @@ const DRIVE = 'https://www.googleapis.com/drive/v3';
 const UPLOAD = 'https://www.googleapis.com/upload/drive/v3/files';
 export const FOLDER_MIME = 'application/vnd.google-apps.folder';
 
-export class GoogleAuth {
+/** Anything that yields a Google access token for the Drive scope. */
+export interface AccessTokenSource {
+  token(): Promise<string>;
+}
+
+/** OAuth refresh-token flow for the robot Workspace user. */
+export class GoogleAuth implements AccessTokenSource {
   private cached?: { token: string; expires: number };
 
   constructor(
@@ -66,7 +72,7 @@ const CHUNK = 16 * 1024 * 1024;
 
 export class DriveClient {
   constructor(
-    private readonly auth: GoogleAuth,
+    private readonly auth: AccessTokenSource,
     private readonly http: HttpDeps,
     private readonly chunkSize = CHUNK,
   ) {
