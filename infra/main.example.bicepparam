@@ -9,3 +9,5 @@ param harvestSchedule = '0 0 6 * * 0'
 param retentionCount = 4
 param startsPerMinute = 10
 param canvasUseOAuth = true
+// Gradebook CSVs are student records (FERPA); read the README before enabling.
+param gradesEnabled = false

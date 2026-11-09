@@ -38,6 +38,9 @@ param startsPerMinute int = 10
 @description('Use Canvas OAuth (developer key with enforced scopes) instead of a static token.')
 param canvasUseOAuth bool = true
 
+@description('Also store a gradebook CSV (student records) next to each export. Needs the extra Canvas scopes and role permissions in the README.')
+param gradesEnabled bool = false
+
 param maximumInstanceCount int = 40
 param instanceMemoryMB int = 2048
 
@@ -174,6 +177,7 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
           { name: 'GOOGLE_REFRESH_TOKEN', value: kvRef('google-refresh-token') }
           { name: 'RETENTION_COUNT', value: string(retentionCount) }
           { name: 'STARTS_PER_MINUTE', value: string(startsPerMinute) }
+          { name: 'GRADES_ENABLED', value: gradesEnabled ? 'true' : 'false' }
         ],
         canvasAuthSettings
       )
