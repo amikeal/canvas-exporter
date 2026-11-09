@@ -2,9 +2,9 @@
   "name": "canvas-exporter",
   "version": "0.1.0",
   "private": true,
-  "description": "Scheduled Canvas LMS course exports (.imscc) into per-instructor Google Shared Drives, as Azure Functions.",
+  "description": "Scheduled Canvas LMS course exports (.imscc, optional gradebook CSV) into per-instructor Google Shared Drives, on Google Cloud Run.",
   "type": "module",
-  "main": "dist/src/functions/*.js",
+  "main": "dist/src/main.js",
   "engines": {
     "node": ">=22"
   },
@@ -12,13 +12,10 @@
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "start": "node dist/src/main.js",
     "local": "tsx src/local.ts"
   },
   "dependencies": {
-    "@azure/data-tables": "^13.3.0",
-    "@azure/functions": "^4.7.0",
-    "@azure/identity": "^4.10.0",
-    "@azure/storage-queue": "^12.27.0",
     "@google-cloud/firestore": "^9.4.0",
     "google-auth-library": "^11.3.3"
   },

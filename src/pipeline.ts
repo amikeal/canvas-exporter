@@ -1,5 +1,5 @@
-// The export pipeline, independent of Azure: every dependency is injected so
-// the same code runs in Functions, in the local runner, and in tests.
+// The export pipeline, independent of the cloud platform: every dependency is injected so
+// the same code runs on Cloud Run, in the local runner, and in tests.
 //
 //   schedule  -> one `start` job per course (staggered)
 //   start     -> POST content export, enqueue `poll`
@@ -22,6 +22,34 @@ export type Job =
   | { stage: 'poll'; runId: string; course: CourseRef; exportId: number; startedAt: string; attempt: number }
   | { stage: 'transfer'; runId: string; course: CourseRef; exportId: number }
   | { stage: 'grades'; runId: string; course: CourseRef; exportId: number; exportedAt: string };
+
+const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+const isStr = (v: unknown, max = 200): v is string => typeof v === 'string' && v.length > 0 && v.length <= max;
+
+/**
+ * Shape-check a job from the queue. Only this service enqueues jobs (Cloud Tasks
+ * with an OIDC token for the invoker account), but the body is still validated
+ * before any field is used in a Canvas URL or a Drive path.
+ */
+export function parseJob(raw: unknown): Job {
+  const j = raw as Record<string, unknown> | null;
+  const c = j?.course as Record<string, unknown> | undefined;
+  const ok =
+    !!j &&
+    isStr(j.runId, 64) &&
+    /^[A-Za-z0-9_-]+$/.test(j.runId as string) &&
+    !!c &&
+    isInt(c.id) &&
+    typeof c.name === 'string' &&
+    typeof c.code === 'string' &&
+    (c.term === undefined || typeof c.term === 'string') &&
+    (j.stage === 'start' ||
+      (j.stage === 'poll' && isInt(j.exportId) && isStr(j.startedAt, 40) && !Number.isNaN(Date.parse(j.startedAt as string)) && isInt(j.attempt)) ||
+      (j.stage === 'transfer' && isInt(j.exportId)) ||
+      (j.stage === 'grades' && isInt(j.exportId) && isStr(j.exportedAt, 40) && !Number.isNaN(Date.parse(j.exportedAt as string))));
+  if (!ok) throw new Error('malformed job');
+  return j as unknown as Job;
+}
 
 export interface Logger {
   info(msg: string, data?: Record<string, unknown>): void;

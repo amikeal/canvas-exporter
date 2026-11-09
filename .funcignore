@@ -1,8 +1,0 @@
-*.ts
-!dist/**
-test/
-infra/
-scripts/
-out/
-Containerfile
-tsconfig.json

@@ -1,5 +1,5 @@
-// Configuration from environment variables. In Azure, secrets arrive as Key Vault
-// references resolved by the platform (see infra/main.bicep); locally, from the
+// Configuration from environment variables. On Cloud Run, secrets arrive as
+// Secret Manager references resolved by the platform (see terraform/); locally, from the
 // shell environment. Values are validated here and never logged.
 
 export class ConfigError extends Error {}
@@ -38,6 +38,24 @@ export interface PipelineConfig {
   startsPerMinute: number;
   /** Also store a gradebook CSV next to each export (student records; off by default). */
   grades: boolean;
+}
+
+/** Where this service runs and how it reaches its own queues and database. */
+export interface GcpConfig {
+  project: string;
+  location: string;
+  startQueue: string;
+  workQueue: string;
+  /** https origin of this Cloud Run service (task target). */
+  serviceUrl: string;
+  invokerServiceAccount: string;
+  /** Custom OIDC audience configured on the Cloud Run service. */
+  audience: string;
+  /** Must equal the queues' retry_config.max_attempts (Terraform sets both). */
+  taskMaxAttempts: number;
+  dispatchDeadlineSec: number;
+  firestoreDatabase: string;
+  port: number;
 }
 
 type Env = Record<string, string | undefined>;
@@ -118,5 +136,33 @@ export function loadPipelineConfig(env: Env = process.env): PipelineConfig {
     exportTimeoutSec: int(env, 'EXPORT_TIMEOUT_SEC', 6 * 3600, 600, 48 * 3600),
     startsPerMinute: int(env, 'STARTS_PER_MINUTE', 10, 1, 600),
     grades: bool(env, 'GRADES_ENABLED', false),
+  };
+}
+
+export function loadGcpConfig(env: Env = process.env): GcpConfig {
+  const v = required(env, ['GCP_PROJECT', 'GCP_LOCATION', 'TASKS_START_QUEUE', 'TASKS_WORK_QUEUE', 'SERVICE_URL', 'TASKS_INVOKER_SA', 'TASKS_AUDIENCE']);
+  const check = (name: string, re: RegExp) => {
+    if (!re.test(v[name]!)) throw new ConfigError(`${name} is not valid`);
+    return v[name]!;
+  };
+  let url: URL;
+  try {
+    url = new URL(v.SERVICE_URL!);
+  } catch {
+    throw new ConfigError('SERVICE_URL is not a valid URL');
+  }
+  if (url.protocol !== 'https:') throw new ConfigError('SERVICE_URL must use https');
+  return {
+    project: check('GCP_PROJECT', /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/),
+    location: check('GCP_LOCATION', /^[a-z]+-[a-z]+\d+$/),
+    startQueue: check('TASKS_START_QUEUE', /^[A-Za-z0-9-]{1,100}$/),
+    workQueue: check('TASKS_WORK_QUEUE', /^[A-Za-z0-9-]{1,100}$/),
+    serviceUrl: url.origin,
+    invokerServiceAccount: check('TASKS_INVOKER_SA', /^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com$/),
+    audience: check('TASKS_AUDIENCE', /^[\w.:/-]{1,200}$/),
+    taskMaxAttempts: int(env, 'TASK_MAX_ATTEMPTS', 8, 1, 100),
+    dispatchDeadlineSec: int(env, 'TASK_DISPATCH_DEADLINE_SEC', 1800, 15, 1800),
+    firestoreDatabase: env.FIRESTORE_DATABASE?.trim() || '(default)',
+    port: int(env, 'PORT', 8080, 1, 65535),
   };
 }
