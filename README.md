@@ -8,6 +8,10 @@ offline, read-only website. The two projects are independent.
 During a Canvas outage an instructor opens **Shared drives → "Canvas Backups – Name (netid)"**,
 downloads the latest export for a course, and opens it with canvas-reader.
 
+> **Picking this project up?** Read [ARCHITECTURE.md](ARCHITECTURE.md) first: the design
+> decisions and their reasons, rejected alternatives, and the ordered list of what still needs
+> verifying.
+
 > Status: prototype. Unit-tested against simulated Canvas, Google and GCP responses, and the
 > container image starts and serves locally. Not yet deployed or run against a real Canvas
 > instance, Google Workspace or GCP project, and the Terraform has not been validated
