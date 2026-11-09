@@ -3,6 +3,7 @@
 
 import { TableClient, type TableEntity } from '@azure/data-tables';
 import type { TokenCredential } from '@azure/identity';
+import type { Firestore } from '@google-cloud/firestore';
 
 export interface DriveRecord {
   driveId: string;
@@ -97,5 +98,47 @@ export class TableState implements StateStore {
     const entity: TableEntity = { partitionKey: String(rec.courseId), rowKey: rec.runId };
     for (const [k, v] of Object.entries(fields)) if (v !== undefined) entity[k] = v;
     await this.runs.upsertEntity(entity, 'Merge');
+  }
+}
+
+/** Run-record fields that are set; undefined ones are left as they are on merge. */
+function definedFields(rec: RunRecord): Record<string, unknown> {
+  const fields: Record<string, unknown> = {
+    status: rec.status,
+    exportId: rec.exportId,
+    detail: rec.detail?.slice(0, 2000),
+    bytes: rec.bytes,
+    sha256: rec.sha256,
+    recipients: rec.recipients,
+    grades: rec.grades,
+    gradesDetail: rec.gradesDetail?.slice(0, 2000),
+  };
+  return Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined));
+}
+
+/**
+ * Firestore (native mode), authenticated as the Cloud Run service account.
+ * Collections: drives/{canvasUserId}, runs/{courseId}_{runId}.
+ */
+export class FirestoreState implements StateStore {
+  constructor(
+    private readonly db: Firestore,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  async getDrive(id: number): Promise<DriveRecord | undefined> {
+    const snap = await this.db.doc(`drives/${id}`).get();
+    const d = snap.data() as DriveRecord | undefined;
+    return d ? { driveId: d.driveId, email: d.email, name: d.name } : undefined;
+  }
+
+  async putDrive(id: number, rec: DriveRecord): Promise<void> {
+    await this.db.doc(`drives/${id}`).set({ driveId: rec.driveId, email: rec.email, name: rec.name });
+  }
+
+  async recordRun(rec: RunRecord): Promise<void> {
+    await this.db
+      .doc(`runs/${rec.courseId}_${rec.runId}`)
+      .set({ courseId: rec.courseId, runId: rec.runId, ...definedFields(rec), updatedAt: new Date(this.now()) }, { merge: true });
   }
 }
