@@ -28,6 +28,7 @@ beforeEach(async () => {
   rt = {
     canvas: { baseUrl: 'https://canvas.example.edu', auth: { kind: 'static', token: 't' }, accountId: '1', termIds: ['42'] },
     taskMaxAttempts: 3,
+    jobTimeoutSec: 60,
     port: 0,
     deps: { canvas, sink: new LocalSink(dir), queue, state, config: loadPipelineConfig({}), domain: 'example.edu', now: () => new Date('2026-11-08T06:00:05Z') },
   };
@@ -88,6 +89,15 @@ describe('POST /task', () => {
     await handleRequest(rt, log, post('/task', grades, { 'x-cloudtasks-taskretrycount': '2' }));
     expect(state.runs.at(-1)).toMatchObject({ grades: 'failed', gradesDetail: 'grades: 403' });
     expect(state.runs.at(-1)!.status).toBeUndefined();
+  });
+
+  it('gives up on a job before the request timeout so the last attempt can still be recorded', async () => {
+    rt.jobTimeoutSec = 0.05;
+    canvas.startExport = () => new Promise(() => {}); // never settles
+    const r = await handleRequest(rt, log, post('/task', start, { 'x-cloudtasks-taskretrycount': '2' }));
+    expect(r.status).toBe(200);
+    expect(state.runs.at(-1)).toMatchObject({ status: 'failed' });
+    expect(state.runs.at(-1)!.detail).toMatch(/abandoned before the request timeout/);
   });
 
   it('drops malformed bodies instead of retrying them forever', async () => {

@@ -18,6 +18,8 @@ export interface Runtime {
   canvas: CanvasConfig;
   /** The queues' max attempts; the handler records a failure on the last one. */
   taskMaxAttempts: number;
+  /** Stop waiting for a job this long after it starts, before Cloud Run's timeout cuts the request. */
+  jobTimeoutSec: number;
   port: number;
 }
 
@@ -48,6 +50,7 @@ export function gcpRuntime(env: Record<string, string | undefined> = process.env
   return {
     canvas,
     taskMaxAttempts: gcp.taskMaxAttempts,
+    jobTimeoutSec: Math.max(15, gcp.dispatchDeadlineSec - 60),
     port: gcp.port,
     deps: {
       canvas: new CanvasClient(canvas.baseUrl, canvasTokenProvider(canvas.baseUrl, canvas.auth, http), http),

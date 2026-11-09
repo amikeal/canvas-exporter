@@ -9,7 +9,9 @@
 //
 // Cloud Tasks retries any non-2xx response and has no dead-letter queue, so on
 // the last allowed attempt a failure is written to the run record and answered
-// with 200; otherwise it would vanish silently.
+// with 200; otherwise it would vanish silently. For the same reason a job that
+// runs too long is treated as failed shortly before the request timeout, while
+// this code can still answer (the abandoned work keeps its lease until it ends).
 
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { handleJob, newRunId, parseJob, scheduleRun, type Job, type Logger } from './pipeline.js';
@@ -68,7 +70,7 @@ async function task(rt: Runtime, log: Logger, req: Request): Promise<Reply> {
   const attempt = Number(req.headers['x-cloudtasks-taskretrycount'] ?? 0) + 1;
   const ctx = { stage: job.stage, runId: job.runId, courseId: job.course.id, exportId: 'exportId' in job ? job.exportId : undefined, attempt };
   try {
-    await handleJob(job, { ...rt.deps, log });
+    await withTimeout(handleJob(job, { ...rt.deps, log }), rt.jobTimeoutSec);
     return reply(200, 'ok');
   } catch (err) {
     const error = (err as Error).message.slice(0, 1000);
@@ -79,6 +81,20 @@ async function task(rt: Runtime, log: Logger, req: Request): Promise<Reply> {
     log.error('job failed permanently', { ...ctx, maxAttempts: rt.taskMaxAttempts, error });
     await recordFailure(rt.deps.state, job, error).catch((e) => log.error('could not record failure', { ...ctx, error: (e as Error).message }));
     return reply(200, 'failed');
+  }
+}
+
+async function withTimeout(work: Promise<void>, sec: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`still running after ${sec}s; abandoned before the request timeout`)), sec * 1000);
+  });
+  // The abandoned job may still reject later; don't let that become an unhandled rejection.
+  work.catch(() => {});
+  try {
+    await Promise.race([work, limit]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
