@@ -3,7 +3,7 @@ import { handleJob, type Job } from '../pipeline.js';
 import { QUEUE_NAME } from '../queue.js';
 import { contextLogger, runtime } from '../runtime.js';
 
-const STAGES = new Set(['start', 'poll', 'transfer']);
+const STAGES = new Set(['start', 'poll', 'transfer', 'grades']);
 
 function parseJob(raw: unknown): Job {
   const job = (typeof raw === 'string' ? JSON.parse(raw) : raw) as Partial<Job> | null;

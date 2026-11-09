@@ -36,6 +36,8 @@ export interface PipelineConfig {
   exportTimeoutSec: number;
   /** Courses started per minute by the scheduler (spreads load on Canvas). */
   startsPerMinute: number;
+  /** Also store a gradebook CSV next to each export (student records; off by default). */
+  grades: boolean;
 }
 
 type Env = Record<string, string | undefined>;
@@ -52,6 +54,14 @@ function int(env: Env, name: string, def: number, min: number, max: number): num
   const n = Number(raw);
   if (!Number.isInteger(n) || n < min || n > max) throw new ConfigError(`${name} must be an integer between ${min} and ${max}`);
   return n;
+}
+
+function bool(env: Env, name: string, def: boolean): boolean {
+  const raw = env[name]?.trim().toLowerCase();
+  if (!raw) return def;
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  throw new ConfigError(`${name} must be true or false`);
 }
 
 function canvasAuth(env: Env): CanvasAuthConfig {
@@ -107,5 +117,6 @@ export function loadPipelineConfig(env: Env = process.env): PipelineConfig {
     pollMaxDelaySec: int(env, 'POLL_MAX_DELAY_SEC', 1800, 30, 6 * 3600),
     exportTimeoutSec: int(env, 'EXPORT_TIMEOUT_SEC', 6 * 3600, 600, 48 * 3600),
     startsPerMinute: int(env, 'STARTS_PER_MINUTE', 10, 1, 600),
+    grades: bool(env, 'GRADES_ENABLED', false),
   };
 }

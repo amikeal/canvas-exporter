@@ -16,9 +16,15 @@ export interface Recipient {
   email: string;
 }
 
+/** What a stored file is. Files stored before kinds existed carry no tag and are exports. */
+export type FileKind = 'export' | 'grades';
+
+export const CONTENT_TYPE: Record<FileKind, string> = { export: 'application/zip', grades: 'text/csv' };
+
 export interface FileMeta {
   courseId: number;
   exportId: number;
+  kind: FileKind;
   size?: number;
 }
 
@@ -33,18 +39,19 @@ export interface BackupSink {
   /** Make sure the recipient has a space they can read; returns its id. */
   prepare(r: Recipient): Promise<string>;
   ensureFolder(spaceId: string, path: string[]): Promise<string>;
-  /** Id of an already-stored copy of this export in the folder, if any (idempotent retries). */
-  findExport(spaceId: string, folderId: string, exportId: number): Promise<string | undefined>;
+  /** Id of an already-stored file of this kind for this export in the folder, if any (idempotent retries). */
+  findFile(spaceId: string, folderId: string, exportId: number, kind: FileKind): Promise<string | undefined>;
   upload(spaceId: string, folderId: string, name: string, body: ReadableStream<Uint8Array>, meta: FileMeta): Promise<Stored>;
   /** Server-side copy into another recipient's folder (co-taught courses). */
   copy(fromId: string, spaceId: string, folderId: string, name: string, meta: FileMeta): Promise<string>;
-  /** Keep the newest `keep` exports in the folder; returns how many were removed. */
-  prune(spaceId: string, folderId: string, keep: number): Promise<number>;
+  /** Keep the newest `keep` files of this kind in the folder; returns how many were removed. */
+  prune(spaceId: string, folderId: string, keep: number, kind: FileKind): Promise<number>;
   /** Remove a file that failed post-upload checks. */
   discard(spaceId: string, fileId: string): Promise<void>;
 }
 
-const props = (m: FileMeta) => ({ canvasCourseId: String(m.courseId), canvasExportId: String(m.exportId) });
+const props = (m: FileMeta) => ({ canvasCourseId: String(m.courseId), canvasExportId: String(m.exportId), canvasFileKind: m.kind });
+const kindOf = (p?: Record<string, string>): FileKind => (p?.canvasFileKind === 'grades' ? 'grades' : 'export');
 
 /** Deterministic UUID-shaped requestId so drive creation is idempotent per Canvas user. */
 export function driveRequestId(canvasUserId: number): string {
@@ -88,16 +95,17 @@ export class DriveSink implements BackupSink {
     return parent;
   }
 
-  async findExport(driveId: string, folderId: string, exportId: number): Promise<string | undefined> {
+  async findFile(driveId: string, folderId: string, exportId: number, kind: FileKind): Promise<string | undefined> {
     const files = await this.drive.list(
       driveId,
       `${q(folderId)} in parents and trashed = false and appProperties has { key='canvasExportId' and value=${q(String(exportId))} }`,
     );
-    return files[0]?.id;
+    // Untagged legacy files count as exports, so the kind is matched here rather than in the query.
+    return files.find((f) => kindOf(f.appProperties) === kind)?.id;
   }
 
   async upload(_driveId: string, folderId: string, name: string, body: ReadableStream<Uint8Array>, meta: FileMeta): Promise<Stored> {
-    const r: UploadResult = await this.drive.upload(folderId, name, body, { appProperties: props(meta), size: meta.size });
+    const r: UploadResult = await this.drive.upload(folderId, name, body, { appProperties: props(meta), size: meta.size, mimeType: CONTENT_TYPE[meta.kind] });
     return r;
   }
 
@@ -105,11 +113,11 @@ export class DriveSink implements BackupSink {
     return this.drive.copy(fromId, folderId, name, props(meta));
   }
 
-  async prune(driveId: string, folderId: string, keep: number): Promise<number> {
+  async prune(driveId: string, folderId: string, keep: number, kind: FileKind): Promise<number> {
     // Drive's query language can't test "key exists", so filter on the tag client-side.
     const files = await this.drive.list(driveId, `${q(folderId)} in parents and trashed = false and mimeType != ${q(FOLDER_MIME)}`, 'createdTime desc');
-    // Only files this tool created (tagged with canvasExportId) are ever removed.
-    const old = files.filter((f) => f.appProperties?.canvasExportId).slice(keep);
+    // Only files this tool created (tagged with canvasExportId) are ever removed; each kind keeps its own N.
+    const old = files.filter((f) => f.appProperties?.canvasExportId && kindOf(f.appProperties) === kind).slice(keep);
     for (const f of old) await this.drive.trash(f.id);
     return old.length;
   }
@@ -151,13 +159,19 @@ export class LocalSink implements BackupSink {
     return dir;
   }
 
-  async findExport(_s: string, folderId: string, exportId: number): Promise<string | undefined> {
+  private async metas(folderId: string): Promise<{ meta: string; file?: string; exportId?: string; kind: FileKind }[]> {
+    const out = [];
     for (const f of await readdir(folderId)) {
       if (!f.endsWith('.meta.json')) continue;
-      const m = JSON.parse(await readFile(join(folderId, f), 'utf8')) as { canvasExportId?: string; file?: string };
-      if (m.canvasExportId === String(exportId) && m.file) return join(folderId, m.file);
+      const m = JSON.parse(await readFile(join(folderId, f), 'utf8')) as Record<string, string>;
+      out.push({ meta: f, file: m.file, exportId: m.canvasExportId, kind: kindOf(m) });
     }
-    return undefined;
+    return out;
+  }
+
+  async findFile(_s: string, folderId: string, exportId: number, kind: FileKind): Promise<string | undefined> {
+    const m = (await this.metas(folderId)).find((x) => x.exportId === String(exportId) && x.kind === kind && x.file);
+    return m ? join(folderId, m.file!) : undefined;
   }
 
   async upload(_s: string, folderId: string, name: string, body: ReadableStream<Uint8Array>, meta: FileMeta): Promise<Stored> {
@@ -195,8 +209,8 @@ export class LocalSink implements BackupSink {
     return dest;
   }
 
-  async prune(_s: string, folderId: string, keep: number): Promise<number> {
-    const metas = (await readdir(folderId)).filter((f) => f.endsWith('.meta.json'));
+  async prune(_s: string, folderId: string, keep: number, kind: FileKind): Promise<number> {
+    const metas = (await this.metas(folderId)).filter((x) => x.kind === kind).map((x) => x.meta);
     const entries = await Promise.all(metas.map(async (m) => ({ m, t: (await stat(join(folderId, m))).mtimeMs })));
     const old = entries.sort((a, b) => b.t - a.t).slice(keep);
     for (const { m } of old) {

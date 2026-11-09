@@ -5,19 +5,23 @@
 //   start     -> POST content export, enqueue `poll`
 //   poll      -> check export; re-enqueue with backoff, or enqueue `transfer`
 //   transfer  -> stream .imscc into each teacher's Shared Drive, prune old copies
+//   grades    -> (GRADES_ENABLED) gradebook CSV next to the export, for teachers
+//                who can see the whole roster in Canvas
 
 import type { CanvasApi } from './canvas.js';
 import type { PipelineConfig } from './config.js';
+import { buildGradebookCsv } from './gradebook.js';
 import { teacherEmail } from './identity.js';
-import { courseFolderPath, courseRef, exportFileName, type CourseRef } from './names.js';
+import { courseFolderPath, courseRef, exportFileName, gradesFileName, type CourseRef } from './names.js';
 import type { JobQueue } from './queue.js';
-import type { BackupSink, Recipient } from './sink.js';
+import type { BackupSink, FileMeta, Recipient } from './sink.js';
 import type { StateStore } from './state.js';
 
 export type Job =
   | { stage: 'start'; runId: string; course: CourseRef }
   | { stage: 'poll'; runId: string; course: CourseRef; exportId: number; startedAt: string; attempt: number }
-  | { stage: 'transfer'; runId: string; course: CourseRef; exportId: number };
+  | { stage: 'transfer'; runId: string; course: CourseRef; exportId: number }
+  | { stage: 'grades'; runId: string; course: CourseRef; exportId: number; exportedAt: string };
 
 export interface Logger {
   info(msg: string, data?: Record<string, unknown>): void;
@@ -63,6 +67,8 @@ export async function handleJob(job: Job, deps: PipelineDeps): Promise<void> {
       return poll(job, deps);
     case 'transfer':
       return transfer(job, deps);
+    case 'grades':
+      return grades(job, deps);
   }
 }
 
@@ -118,15 +124,16 @@ async function transfer(job: Extract<Job, { stage: 'transfer' }>, deps: Pipeline
   // Fresh export record: attachment URLs are short-lived signed links.
   const exp = await deps.canvas.getExport(course.id, exportId);
   if (exp.workflow_state !== 'exported' || !exp.attachment?.url) throw new Error(`export ${exportId} has no downloadable attachment`);
-  const name = exportFileName(exportId, exp.created_at ? new Date(exp.created_at) : deps.now());
-  const meta = { courseId: course.id, exportId, size: exp.attachment.size };
+  const exportedAt = exp.created_at ? new Date(exp.created_at) : deps.now();
+  const name = exportFileName(exportId, exportedAt);
+  const meta: FileMeta = { courseId: course.id, exportId, kind: 'export', size: exp.attachment.size };
   const path = courseFolderPath(course);
 
   const targets: { r: Recipient; space: string; folder: string; existing?: string }[] = [];
   for (const r of recipients) {
     const space = await deps.sink.prepare(r);
     const folder = await deps.sink.ensureFolder(space, path);
-    targets.push({ r, space, folder, existing: await deps.sink.findExport(space, folder, exportId) });
+    targets.push({ r, space, folder, existing: await deps.sink.findFile(space, folder, exportId, 'export') });
   }
 
   // Download once (or reuse a copy stored by an earlier, interrupted attempt), then copy server-side.
@@ -153,10 +160,80 @@ async function transfer(job: Extract<Job, { stage: 'transfer' }>, deps: Pipeline
   }
 
   let pruned = 0;
-  for (const t of targets) pruned += await deps.sink.prune(t.space, t.folder, deps.config.retention);
+  for (const t of targets) pruned += await deps.sink.prune(t.space, t.folder, deps.config.retention, 'export');
 
   await deps.state.recordRun({ ...base, status: 'stored', bytes, sha256, recipients: recipients.map((r) => r.email) });
   deps.log.info('export stored', { ...base, recipients: recipients.length, bytes, pruned });
+  // A separate job: a gradebook failure is retried on its own and never re-downloads the export.
+  if (deps.config.grades) await deps.queue.send({ stage: 'grades', runId: job.runId, course, exportId, exportedAt: exportedAt.toISOString() });
+}
+
+async function grades(job: Extract<Job, { stage: 'grades' }>, deps: PipelineDeps): Promise<void> {
+  const { course, exportId } = job;
+  const base = { courseId: course.id, runId: job.runId, exportId };
+
+  // Only teachers who could see every student's grades in Canvas get the CSV.
+  // (Unmappable teachers were already logged by the transfer stage.)
+  const recipients: Recipient[] = [];
+  let withheld = 0;
+  for (const t of await deps.canvas.listTeachers(course.id)) {
+    const m = teacherEmail(t.loginId, deps.domain);
+    if (!m.ok) continue;
+    if (t.sectionLimited) {
+      withheld++;
+      deps.log.warn('grades withheld from section-limited teacher', { courseId: course.id, canvasUserId: t.userId });
+      continue;
+    }
+    recipients.push({ canvasUserId: t.userId, name: t.name, email: m.email });
+  }
+  if (!recipients.length) {
+    const gradesDetail = withheld ? `all ${withheld} mappable teacher(s) are limited to their sections` : 'no teacher could be mapped to a Google account';
+    await deps.state.recordRun({ ...base, grades: 'withheld', gradesDetail });
+    return;
+  }
+
+  const name = gradesFileName(exportId, new Date(job.exportedAt));
+  const path = courseFolderPath(course);
+  const targets: { space: string; folder: string; existing?: string }[] = [];
+  for (const r of recipients) {
+    const space = await deps.sink.prepare(r);
+    const folder = await deps.sink.ensureFolder(space, path);
+    targets.push({ space, folder, existing: await deps.sink.findFile(space, folder, exportId, 'grades') });
+  }
+
+  let sourceId = targets.find((t) => t.existing)?.existing;
+  let counts: Record<string, number> = {};
+  if (!sourceId) {
+    const data = await deps.canvas.getGradebook(course.id);
+    const csv = buildGradebookCsv(data);
+    const meta: FileMeta = { courseId: course.id, exportId, kind: 'grades', size: csv.length };
+    const first = targets[0]!;
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(csv);
+        c.close();
+      },
+    });
+    const stored = await deps.sink.upload(first.space, first.folder, name, body, meta);
+    if (stored.size !== csv.length) {
+      await deps.sink.discard(first.space, stored.id).catch(() => {});
+      throw new Error(`grades for export ${exportId}: stored ${stored.size} bytes, expected ${csv.length}`);
+    }
+    first.existing = sourceId = stored.id;
+    // Counts only: names and scores never go to logs or the run table.
+    counts = { students: data.students.length, assignments: data.assignments.length, bytes: csv.length };
+  }
+  const meta: FileMeta = { courseId: course.id, exportId, kind: 'grades' };
+  for (const t of targets) {
+    if (!t.existing) t.existing = await deps.sink.copy(sourceId, t.space, t.folder, name, meta);
+  }
+
+  let pruned = 0;
+  for (const t of targets) pruned += await deps.sink.prune(t.space, t.folder, deps.config.retention, 'grades');
+
+  const gradesDetail = withheld ? `withheld from ${withheld} section-limited teacher(s)` : undefined;
+  await deps.state.recordRun({ ...base, grades: 'stored', gradesDetail });
+  deps.log.info('grades stored', { ...base, recipients: recipients.length, withheld, pruned, ...counts });
 }
 
 /**

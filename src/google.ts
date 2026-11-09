@@ -184,13 +184,14 @@ export class DriveClient {
     parentId: string,
     name: string,
     body: ReadableStream<Uint8Array>,
-    meta: { appProperties: Record<string, string>; size?: number },
+    meta: { appProperties: Record<string, string>; size?: number; mimeType?: string },
   ): Promise<UploadResult> {
+    const mimeType = meta.mimeType ?? 'application/zip';
     const init = new URLSearchParams({ uploadType: 'resumable', supportsAllDrives: 'true', fields: 'id,size,md5Checksum' });
     const headers: Record<string, string> = {
       Authorization: `Bearer ${await this.auth.token()}`,
       'Content-Type': 'application/json; charset=UTF-8',
-      'X-Upload-Content-Type': 'application/zip',
+      'X-Upload-Content-Type': mimeType,
     };
     if (meta.size) headers['X-Upload-Content-Length'] = String(meta.size);
     const startUrl = `${UPLOAD}?${init}`;
@@ -198,7 +199,8 @@ export class DriveClient {
       await fetchWithRetry(this.http, startUrl, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ name, parents: [parentId], mimeType: 'application/zip', appProperties: meta.appProperties }),
+        // A non-Google mimeType: Drive stores the bytes as-is and never converts (e.g. CSV to a Sheet).
+        body: JSON.stringify({ name, parents: [parentId], mimeType, appProperties: meta.appProperties }),
       }, { idempotent: true }),
       startUrl,
     );

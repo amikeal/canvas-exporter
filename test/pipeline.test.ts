@@ -203,6 +203,84 @@ describe('transfer', () => {
   });
 });
 
+describe('grades', () => {
+  const folderOf = (who: string) => join(dir, who, 'Fall 2026', 'ETH 101 – Digital Ethics (9)');
+  const transferJob: Job = { stage: 'transfer', runId: 'r1', course, exportId: 77 };
+  beforeEach(() => {
+    canvas.exportState = 'exported';
+    deps.config.grades = true;
+  });
+
+  it('is off by default: no grades job is queued', async () => {
+    deps.config.grades = loadPipelineConfig({}).grades;
+    await handleJob(transferJob, deps);
+    expect(queue.items).toHaveLength(0);
+    expect(canvas.gradebookCalls).toBe(0);
+  });
+
+  it('stores a CSV next to the export, named after the export date and id', async () => {
+    await handleJob(transferJob, deps);
+    expect(queue.items.map((i) => i.job)).toEqual([{ stage: 'grades', runId: 'r1', course, exportId: 77, exportedAt: '2026-11-08T06:30:00.000Z' }]);
+    await drain();
+    const files = (await readdir(folderOf('ada@example.edu'))).filter((f) => !f.endsWith('.meta.json')).sort();
+    expect(files).toEqual(['2026-11-08 export 77.imscc', '2026-11-08 grades 77.csv']);
+    const csv = await readFile(join(folderOf('ada@example.edu'), '2026-11-08 grades 77.csv'), 'utf8');
+    expect(csv).toContain('Essay (10)');
+    expect(csv).toContain('"Student, Sam",50,sam,Section 1,9,90');
+    const meta = JSON.parse(await readFile(join(folderOf('ada@example.edu'), '2026-11-08 grades 77.csv.meta.json'), 'utf8'));
+    expect(meta).toMatchObject({ canvasExportId: '77', canvasFileKind: 'grades' });
+    expect(state.runs.at(-1)).toMatchObject({ grades: 'stored' });
+    expect(state.runs.at(-1)!.status).toBeUndefined(); // the export's status is not overwritten
+    // Logs carry counts, never names or scores.
+    expect(logs.join('\n')).not.toContain('Sam');
+  });
+
+  it('withholds grades from section-limited teachers but still gives them the export', async () => {
+    canvas.teachers = [
+      { userId: 1, name: 'Ada', loginId: 'ada', sectionLimited: false },
+      { userId: 2, name: 'Grace', loginId: 'grace', sectionLimited: true },
+    ];
+    await handleJob(transferJob, deps);
+    await drain();
+    expect(await readdir(folderOf('ada@example.edu'))).toContain('2026-11-08 grades 77.csv');
+    const grace = await readdir(folderOf('grace@example.edu'));
+    expect(grace).toContain('2026-11-08 export 77.imscc');
+    expect(grace.some((f) => f.includes('grades'))).toBe(false);
+    expect(logs.some((l) => l.includes('grades withheld') && l.includes('"canvasUserId":2'))).toBe(true);
+    expect(state.runs.at(-1)).toMatchObject({ grades: 'stored', gradesDetail: 'withheld from 1 section-limited teacher(s)' });
+  });
+
+  it('records withheld and reads no grades when every teacher is section-limited', async () => {
+    canvas.teachers = [{ userId: 2, name: 'Grace', loginId: 'grace', sectionLimited: true }];
+    await handleJob(transferJob, deps);
+    await drain();
+    expect(canvas.gradebookCalls).toBe(0);
+    expect(state.runs.at(-1)).toMatchObject({ grades: 'withheld' });
+  });
+
+  it('copies to co-teachers and is idempotent on retry', async () => {
+    canvas.teachers = [
+      { userId: 1, name: 'Ada', loginId: 'ada', sectionLimited: false },
+      { userId: 3, name: 'Grace', loginId: 'grace', sectionLimited: false },
+    ];
+    const gradesJob: Job = { stage: 'grades', runId: 'r1', course, exportId: 77, exportedAt: '2026-11-08T06:30:00Z' };
+    await handleJob(gradesJob, deps);
+    await handleJob(gradesJob, deps);
+    expect(canvas.gradebookCalls).toBe(1);
+    for (const who of ['ada@example.edu', 'grace@example.edu']) expect(await readdir(folderOf(who))).toContain('2026-11-08 grades 77.csv');
+  });
+
+  it('keeps N of each kind, so CSVs do not crowd out exports', async () => {
+    for (const id of [71, 72, 73]) {
+      await handleJob({ ...transferJob, exportId: id }, deps);
+      await drain();
+      await new Promise((r) => setTimeout(r, 15)); // distinct mtimes
+    }
+    const files = (await readdir(folderOf('ada@example.edu'))).filter((f) => !f.endsWith('.meta.json')).sort();
+    expect(files).toEqual(['2026-11-08 export 72.imscc', '2026-11-08 export 73.imscc', '2026-11-08 grades 72.csv', '2026-11-08 grades 73.csv']);
+  });
+});
+
 describe('zipTrailerCheck', () => {
   it('finds the EOCD record even when it spans chunk boundaries', async () => {
     const zip = emptyZip(200_000);

@@ -37,6 +37,13 @@ describe('config', () => {
     [{ ...canvasEnv, CANVAS_ACCOUNT_ID: '../1' }],
   ])('rejects malformed Canvas settings', (env) => expect(() => loadCanvasConfig(env)).toThrow(ConfigError));
 
+  it('parses GRADES_ENABLED strictly and defaults it off', () => {
+    expect(loadPipelineConfig({}).grades).toBe(false);
+    expect(loadPipelineConfig({ GRADES_ENABLED: 'True' }).grades).toBe(true);
+    expect(loadPipelineConfig({ GRADES_ENABLED: 'false' }).grades).toBe(false);
+    expect(() => loadPipelineConfig({ GRADES_ENABLED: 'yes' })).toThrow(ConfigError);
+  });
+
   it('rejects an invalid Google domain and out-of-range numbers', () => {
     expect(() => loadGoogleConfig({ ...googleEnv, GOOGLE_DOMAIN: 'example' })).toThrow(ConfigError);
     expect(() => loadPipelineConfig({ RETENTION_COUNT: '0' })).toThrow(ConfigError);

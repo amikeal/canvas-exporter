@@ -12,10 +12,16 @@ export interface DriveRecord {
 
 export type RunStatus = 'started' | 'exported' | 'stored' | 'failed' | 'timeout' | 'no-recipients';
 
+/** Outcome of the gradebook CSV, recorded on the same run row as the export. */
+export type GradesStatus = 'stored' | 'withheld';
+
+/** Fields left undefined are not written, so the export and grades stages update one row independently. */
 export interface RunRecord {
   courseId: number;
   runId: string;
-  status: RunStatus;
+  status?: RunStatus;
+  grades?: GradesStatus;
+  gradesDetail?: string;
   exportId?: number;
   detail?: string;
   bytes?: number;
@@ -78,16 +84,18 @@ export class TableState implements StateStore {
 
   async recordRun(rec: RunRecord): Promise<void> {
     await this.init();
-    const entity: TableEntity = {
-      partitionKey: String(rec.courseId),
-      rowKey: rec.runId,
+    const fields: Record<string, unknown> = {
       status: rec.status,
       exportId: rec.exportId,
       detail: rec.detail?.slice(0, 2000),
       bytes: rec.bytes,
       sha256: rec.sha256,
       recipients: rec.recipients?.join(','),
+      grades: rec.grades,
+      gradesDetail: rec.gradesDetail?.slice(0, 2000),
     };
+    const entity: TableEntity = { partitionKey: String(rec.courseId), rowKey: rec.runId };
+    for (const [k, v] of Object.entries(fields)) if (v !== undefined) entity[k] = v;
     await this.runs.upsertEntity(entity, 'Merge');
   }
 }

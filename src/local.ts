@@ -66,7 +66,10 @@ for (let item = queue.take(); item; item = queue.take()) {
   await handleJob(item.job, deps);
 }
 
-const last = state.runs.at(-1);
+const recent = [...state.runs].reverse();
+const last = recent.find((r) => r.status);
 console.log(`Result: ${last?.status ?? 'unknown'}${last?.detail ? ` — ${last.detail}` : ''}`);
 if (last?.bytes) console.log(`${(last.bytes / 1024 ** 2).toFixed(1)} MB, sha256 ${last.sha256}`);
-process.exit(last?.status === 'stored' ? 0 : 1);
+const g = recent.find((r) => r.grades);
+if (config.grades) console.log(`Grades: ${g?.grades ?? 'not run'}${g?.gradesDetail ? ` — ${g.gradesDetail}` : ''}`);
+process.exit(last?.status === 'stored' && (!config.grades || g?.grades) ? 0 : 1);

@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { DriveClient, GoogleAuth, q } from '../src/google.js';
+import { DriveSink } from '../src/sink.js';
+import { MemoryState } from '../src/state.js';
 import { fakeHttp, json, streamOf } from './helpers.js';
 
 const KiB = 1024;
@@ -111,5 +113,47 @@ describe('DriveClient shared drives', () => {
     const { client, calls } = drive(() => json({}));
     await client.restrictDrive('d1');
     expect(JSON.parse(new TextDecoder().decode(calls.at(-1)!.body))).toEqual({ restrictions: { domainUsersOnly: true, driveMembersOnly: true } });
+  });
+});
+
+describe('DriveSink file kinds', () => {
+  it('uploads the grades CSV as text/csv (no conversion) tagged with its kind', async () => {
+    const srv = uploadServer();
+    const { client, calls } = drive(srv.handler);
+    const sink = new DriveSink(client, new MemoryState(), { prefix: 'Canvas Backups', notify: false });
+    await sink.upload('d', 'folder1', 'g.csv', streamOf(new Uint8Array([1, 2])), { courseId: 9, exportId: 7, kind: 'grades', size: 2 });
+    const init = calls.find((c) => c.method === 'POST' && c.url.includes('uploadType=resumable'))!;
+    expect(init.headers.get('x-upload-content-type')).toBe('text/csv');
+    const body = JSON.parse(new TextDecoder().decode(init.body));
+    expect(body.mimeType).toBe('text/csv');
+    expect(body.appProperties).toEqual({ canvasCourseId: '9', canvasExportId: '7', canvasFileKind: 'grades' });
+  });
+
+  it('prunes each kind separately; untagged legacy files count as exports; foreign files are never touched', async () => {
+    const files = [
+      { id: 'e3', appProperties: { canvasExportId: '3', canvasFileKind: 'export' } },
+      { id: 'g3', appProperties: { canvasExportId: '3', canvasFileKind: 'grades' } },
+      { id: 'e2', appProperties: { canvasExportId: '2' } },
+      { id: 'g2', appProperties: { canvasExportId: '2', canvasFileKind: 'grades' } },
+      { id: 'mine', appProperties: {} },
+      { id: 'e1', appProperties: { canvasExportId: '1', canvasFileKind: 'export' } },
+    ];
+    const trashed: string[] = [];
+    const { client } = drive((r) => {
+      if (r.method === 'GET') return json({ files });
+      if (r.method === 'PATCH') {
+        trashed.push(new URL(r.url).pathname.split('/').pop()!);
+        return json({});
+      }
+      throw new Error(`unexpected ${r.method}`);
+    });
+    const sink = new DriveSink(client, new MemoryState(), { prefix: 'Canvas Backups', notify: false });
+    expect(await sink.prune('d', 'f', 1, 'grades')).toBe(1);
+    expect(trashed).toEqual(['g2']);
+    trashed.length = 0;
+    expect(await sink.prune('d', 'f', 1, 'export')).toBe(2);
+    expect(trashed).toEqual(['e2', 'e1']);
+    // The fake ignores the query; this checks the client-side kind match (e3 comes first but is an export).
+    expect(await sink.findFile('d', 'f', 3, 'grades')).toBe('g3');
   });
 });

@@ -35,6 +35,11 @@ export function exportFileName(exportId: number, at: Date): string {
   return `${at.toISOString().slice(0, 10)} export ${exportId}.imscc`;
 }
 
+/** "2026-11-08 grades 4711.csv" — sits next to the export it was taken with. */
+export function gradesFileName(exportId: number, at: Date): string {
+  return `${at.toISOString().slice(0, 10)} grades ${exportId}.csv`;
+}
+
 export function driveName(prefix: string, teacherName: string, email: string): string {
   // The address local part keeps names unique when two instructors share a display name.
   return cleanName(`${prefix} – ${teacherName} (${email.split('@')[0]})`, 100);
