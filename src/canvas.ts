@@ -27,6 +27,55 @@ export interface Teacher {
   userId: number;
   name: string;
   loginId?: string;
+  /**
+   * Every one of the teacher's enrollments is limited to their own sections, so
+   * Canvas would not show them the whole roster. Unknown is treated as limited.
+   */
+  sectionLimited: boolean;
+}
+
+/** Totals from the Enrollments API (whole course, not a grading period). */
+export interface EnrollmentGrades {
+  current_score?: number | null;
+  unposted_current_score?: number | null;
+  final_score?: number | null;
+  unposted_final_score?: number | null;
+  current_grade?: string | null;
+  unposted_current_grade?: string | null;
+  final_grade?: string | null;
+  unposted_final_grade?: string | null;
+}
+
+export interface GradebookAssignment {
+  id: number;
+  name: string;
+  pointsPossible?: number | null;
+  gradingType?: string;
+}
+
+export interface GradebookStudent {
+  userId: number;
+  sortableName: string;
+  sisUserId?: string;
+  loginId?: string;
+  sections: string[];
+  grades: EnrollmentGrades;
+}
+
+export interface GradebookSubmission {
+  assignmentId: number;
+  userId: number;
+  score?: number | null;
+  grade?: string | null;
+  excused?: boolean;
+}
+
+export interface GradebookData {
+  /** In gradebook order: assignment group position, then assignment position. */
+  assignments: GradebookAssignment[];
+  /** Active students, sorted by sortable name. */
+  students: GradebookStudent[];
+  submissions: GradebookSubmission[];
 }
 
 export interface Download {
@@ -42,7 +91,11 @@ export interface CanvasApi {
   getExport(courseId: number, exportId: number): Promise<ContentExport>;
   listTeachers(courseId: number): Promise<Teacher[]>;
   openDownload(url: string): Promise<Download>;
+  getGradebook(courseId: number): Promise<GradebookData>;
 }
+
+/** Submission types Canvas leaves out of the gradebook (GradeCalculator#gradable_assignments). */
+const NOT_GRADEBOOK = new Set(['not_graded', 'wiki_page']);
 
 const MAX_REDIRECTS = 5;
 
@@ -152,12 +205,82 @@ export class CanvasClient implements CanvasApi {
     q.append('type[]', 'TeacherEnrollment');
     q.append('state[]', 'active');
     const seen = new Map<number, Teacher>();
-    type Enrollment = { user_id: number; user?: { id: number; name?: string; sortable_name?: string; login_id?: string } };
+    type Enrollment = {
+      user_id: number;
+      limit_privileges_to_course_section?: boolean;
+      user?: { id: number; name?: string; sortable_name?: string; login_id?: string };
+    };
     for await (const e of this.paginate<Enrollment>(this.url(`/api/v1/courses/${courseId}/enrollments`, q))) {
       const id = e.user?.id ?? e.user_id;
-      if (!seen.has(id)) seen.set(id, { userId: id, name: e.user?.name ?? `User ${id}`, loginId: e.user?.login_id });
+      // One enrollment per section; any unrestricted one gives course-wide visibility.
+      const limited = e.limit_privileges_to_course_section !== false;
+      const t = seen.get(id);
+      if (t) t.sectionLimited &&= limited;
+      else seen.set(id, { userId: id, name: e.user?.name ?? `User ${id}`, loginId: e.user?.login_id, sectionLimited: limited });
     }
     return [...seen.values()];
+  }
+
+  /** Everything needed to rebuild Canvas's gradebook CSV, from documented read-only endpoints. */
+  async getGradebook(courseId: number): Promise<GradebookData> {
+    const base = `/api/v1/courses/${courseId}`;
+    const page = (extra: Record<string, string | string[]>) => {
+      const q = new URLSearchParams({ per_page: '100' });
+      for (const [k, v] of Object.entries(extra)) for (const x of [v].flat()) q.append(k, x);
+      return q;
+    };
+
+    type Group = {
+      position?: number;
+      assignments?: { id: number; name: string; points_possible?: number | null; grading_type?: string; position?: number; published?: boolean; submission_types?: string[] }[];
+    };
+    const ordered: (GradebookAssignment & { g: number; p: number })[] = [];
+    for await (const g of this.paginate<Group>(this.url(`${base}/assignment_groups`, page({ 'include[]': 'assignments', 'exclude_response_fields[]': 'description' })))) {
+      for (const a of g.assignments ?? []) {
+        if (a.published === false || a.submission_types?.some((t) => NOT_GRADEBOOK.has(t))) continue;
+        ordered.push({ id: a.id, name: a.name, pointsPossible: a.points_possible, gradingType: a.grading_type, g: g.position ?? 0, p: a.position ?? 0 });
+      }
+    }
+    ordered.sort((a, b) => a.g - b.g || a.p - b.p || a.id - b.id);
+    const assignments = ordered.map(({ g: _g, p: _p, ...a }) => a);
+
+    const sectionNames = new Map<number, string>();
+    for await (const s of this.paginate<{ id: number; name: string }>(this.url(`${base}/sections`, page({})))) sectionNames.set(s.id, s.name);
+
+    type Enrollment = {
+      user_id: number;
+      course_section_id?: number;
+      grades?: EnrollmentGrades;
+      user?: { id: number; name?: string; sortable_name?: string; sis_user_id?: string | null; login_id?: string | null };
+    };
+    const students = new Map<number, GradebookStudent>();
+    for await (const e of this.paginate<Enrollment>(this.url(`${base}/enrollments`, page({ 'type[]': 'StudentEnrollment', 'state[]': 'active' })))) {
+      const id = e.user?.id ?? e.user_id;
+      let s = students.get(id);
+      if (!s) {
+        s = {
+          userId: id,
+          sortableName: e.user?.sortable_name ?? e.user?.name ?? `User ${id}`,
+          sisUserId: e.user?.sis_user_id ?? undefined,
+          loginId: e.user?.login_id ?? undefined,
+          sections: [],
+          grades: e.grades ?? {},
+        };
+        students.set(id, s);
+      }
+      const section = e.course_section_id !== undefined ? sectionNames.get(e.course_section_id) : undefined;
+      if (section && !s.sections.includes(section)) s.sections.push(section);
+    }
+
+    type Submission = { assignment_id: number; user_id: number; score?: number | null; grade?: string | null; excused?: boolean | null };
+    const submissions: GradebookSubmission[] = [];
+    for await (const s of this.paginate<Submission>(this.url(`${base}/students/submissions`, page({ 'student_ids[]': 'all', enrollment_state: 'active' })))) {
+      submissions.push({ assignmentId: s.assignment_id, userId: s.user_id, score: s.score, grade: s.grade, excused: s.excused === true });
+    }
+
+    const sorted = [...students.values()].sort((a, b) => a.sortableName.toLowerCase().localeCompare(b.sortableName.toLowerCase()) || a.userId - b.userId);
+    for (const s of sorted) s.sections.sort();
+    return { assignments, students: sorted, submissions };
   }
 
   /**

@@ -74,19 +74,86 @@ describe('CanvasClient', () => {
   it('lists distinct active teachers with login ids', async () => {
     const { deps, calls } = fakeHttp(() =>
       json([
-        { user_id: 5, user: { id: 5, name: 'Ada', login_id: 'ada' } },
-        { user_id: 5, user: { id: 5, name: 'Ada', login_id: 'ada' } },
-        { user_id: 6, user: { id: 6, name: 'Bo' } },
+        { user_id: 5, limit_privileges_to_course_section: false, user: { id: 5, name: 'Ada', login_id: 'ada' } },
+        { user_id: 5, limit_privileges_to_course_section: false, user: { id: 5, name: 'Ada', login_id: 'ada' } },
+        { user_id: 6, limit_privileges_to_course_section: false, user: { id: 6, name: 'Bo' } },
       ]),
     );
     const t = await new CanvasClient(BASE, staticToken('tok'), deps).listTeachers(9);
     expect(t).toEqual([
-      { userId: 5, name: 'Ada', loginId: 'ada' },
-      { userId: 6, name: 'Bo', loginId: undefined },
+      { userId: 5, name: 'Ada', loginId: 'ada', sectionLimited: false },
+      { userId: 6, name: 'Bo', loginId: undefined, sectionLimited: false },
     ]);
     const u = new URL(calls[0]!.url);
     expect(u.searchParams.getAll('type[]')).toEqual(['TeacherEnrollment']);
     expect(u.searchParams.getAll('state[]')).toEqual(['active']);
+  });
+
+  it('marks a teacher section-limited only if every enrollment is limited (unknown counts as limited)', async () => {
+    const { deps } = fakeHttp(() =>
+      json([
+        { user_id: 1, limit_privileges_to_course_section: true, user: { id: 1, name: 'Limited' } },
+        { user_id: 2, limit_privileges_to_course_section: true, user: { id: 2, name: 'Mixed' } },
+        { user_id: 2, limit_privileges_to_course_section: false, user: { id: 2, name: 'Mixed' } },
+        { user_id: 3, user: { id: 3, name: 'Unknown' } },
+      ]),
+    );
+    const t = await new CanvasClient(BASE, staticToken('tok'), deps).listTeachers(9);
+    expect(t.map((x) => [x.name, x.sectionLimited])).toEqual([
+      ['Limited', true],
+      ['Mixed', false],
+      ['Unknown', true],
+    ]);
+  });
+
+  it('collects gradebook data from documented endpoints, in gradebook order', async () => {
+    const { deps, calls } = fakeHttp((r) => {
+      const path = new URL(r.url).pathname;
+      if (path.endsWith('/assignment_groups'))
+        return json([
+          {
+            position: 2,
+            assignments: [
+              { id: 30, name: 'Final', points_possible: 100, position: 1, published: true, submission_types: ['online_upload'] },
+              { id: 31, name: 'Draft', points_possible: 10, position: 2, published: false, submission_types: ['online_upload'] },
+            ],
+          },
+          {
+            position: 1,
+            assignments: [
+              { id: 11, name: 'Quiz 2', points_possible: 5, position: 2, published: true, submission_types: ['online_quiz'] },
+              { id: 10, name: 'Quiz 1', points_possible: 5, position: 1, published: true, submission_types: ['online_quiz'] },
+              { id: 12, name: 'Attendance', position: 3, published: true, submission_types: ['not_graded'] },
+              { id: 13, name: 'Page', position: 4, published: true, submission_types: ['wiki_page'] },
+            ],
+          },
+        ]);
+      if (path.endsWith('/sections')) return json([{ id: 1, name: 'B' }, { id: 2, name: 'A' }]);
+      if (path.endsWith('/enrollments'))
+        return json([
+          { user_id: 8, course_section_id: 1, grades: { current_score: 90 }, user: { id: 8, sortable_name: 'Zed, Zoe', login_id: 'zz' } },
+          { user_id: 7, course_section_id: 1, grades: { current_score: 80 }, user: { id: 7, sortable_name: 'Abel, Al', sis_user_id: 'S7', login_id: 'aa' } },
+          { user_id: 7, course_section_id: 2, grades: { current_score: 80 }, user: { id: 7, sortable_name: 'Abel, Al', sis_user_id: 'S7', login_id: 'aa' } },
+        ]);
+      if (path.endsWith('/students/submissions')) return json([{ assignment_id: 10, user_id: 7, score: 4, grade: '4', excused: null, body: 'not kept' }]);
+      return new Response('', { status: 404 });
+    });
+    const g = await new CanvasClient(BASE, staticToken('tok'), deps).getGradebook(9);
+    expect(g.assignments.map((a) => a.id)).toEqual([10, 11, 30]);
+    expect(g.students.map((s) => [s.userId, s.sections, s.sisUserId])).toEqual([
+      [7, ['A', 'B'], 'S7'],
+      [8, ['B'], undefined],
+    ]);
+    expect(g.submissions).toEqual([{ assignmentId: 10, userId: 7, score: 4, grade: '4', excused: false }]);
+
+    const q = (p: string) => new URL(calls.find((c) => c.url.includes(p))!.url).searchParams;
+    expect(q('/enrollments').getAll('type[]')).toEqual(['StudentEnrollment']);
+    expect(q('/enrollments').getAll('state[]')).toEqual(['active']);
+    expect(q('/students/submissions').getAll('student_ids[]')).toEqual(['all']);
+    expect(q('/students/submissions').get('enrollment_state')).toBe('active');
+    expect(q('/assignment_groups').getAll('include[]')).toEqual(['assignments']);
+    // Read-only: every gradebook call is a GET.
+    expect(calls.every((c) => c.method === 'GET')).toBe(true);
   });
 
   it('follows the download redirect without sending the token off-origin', async () => {

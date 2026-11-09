@@ -2,7 +2,7 @@ import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { CanvasApi, CanvasCourse, ContentExport, Teacher } from '../src/canvas.js';
+import type { CanvasApi, CanvasCourse, ContentExport, GradebookData, Teacher } from '../src/canvas.js';
 import { loadPipelineConfig } from '../src/config.js';
 import { teacherEmail } from '../src/identity.js';
 import { handleJob, scheduleRun, zipTrailerCheck, type Job, type PipelineDeps } from '../src/pipeline.js';
@@ -15,7 +15,7 @@ const course = { id: 9, name: 'Digital Ethics', code: 'ETH 101', term: 'Fall 202
 
 class FakeCanvas implements CanvasApi {
   courses: CanvasCourse[] = [];
-  teachers: Teacher[] = [{ userId: 1, name: 'Ada Lovelace', loginId: 'ada' }];
+  teachers: Teacher[] = [{ userId: 1, name: 'Ada Lovelace', loginId: 'ada', sectionLimited: false }];
   exportState: ContentExport['workflow_state'] = 'exporting';
   payload: Uint8Array = emptyZip(1000);
   downloads = 0;
@@ -42,6 +42,16 @@ class FakeCanvas implements CanvasApi {
   async openDownload() {
     this.downloads++;
     return { body: streamOf(this.payload), size: this.payload.length };
+  }
+  gradebook: GradebookData = {
+    assignments: [{ id: 10, name: 'Essay', pointsPossible: 10 }],
+    students: [{ userId: 50, sortableName: 'Student, Sam', loginId: 'sam', sections: ['Section 1'], grades: { current_score: 90 } }],
+    submissions: [{ assignmentId: 10, userId: 50, score: 9 }],
+  };
+  gradebookCalls = 0;
+  async getGradebook() {
+    this.gradebookCalls++;
+    return this.gradebook;
   }
 }
 
@@ -149,9 +159,9 @@ describe('transfer', () => {
 
   it('downloads once and copies to co-teachers; skips unmappable teachers', async () => {
     canvas.teachers = [
-      { userId: 1, name: 'Ada', loginId: 'ada' },
-      { userId: 2, name: 'Grace', loginId: 'grace' },
-      { userId: 3, name: 'Outsider', loginId: 'someone@gmail.com' },
+      { userId: 1, name: 'Ada', loginId: 'ada', sectionLimited: false },
+      { userId: 2, name: 'Grace', loginId: 'grace', sectionLimited: false },
+      { userId: 3, name: 'Outsider', loginId: 'someone@gmail.com', sectionLimited: false },
     ];
     await handleJob(transferJob, deps);
     expect(canvas.downloads).toBe(1);
@@ -186,7 +196,7 @@ describe('transfer', () => {
   });
 
   it('records courses with no mappable teacher and stores nothing', async () => {
-    canvas.teachers = [{ userId: 3, name: 'No Login' }];
+    canvas.teachers = [{ userId: 3, name: 'No Login', sectionLimited: false }];
     await handleJob(transferJob, deps);
     expect(state.runs.at(-1)!.status).toBe('no-recipients');
     expect(canvas.downloads).toBe(0);
