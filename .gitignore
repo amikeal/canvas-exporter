@@ -4,3 +4,7 @@ out/
 *.imscc
 .env
 .DS_Store
+.terraform/
+*.tfstate
+*.tfstate.*
+terraform/terraform.tfvars

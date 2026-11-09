@@ -1,0 +1,11 @@
+# Copy to terraform.tfvars (gitignored). None of these are secrets.
+project_id      = "univ-canvas-exporter"
+region          = "us-east4"
+image           = "us-east4-docker.pkg.dev/univ-canvas-exporter/containers/canvas-exporter@sha256:REPLACE"
+canvas_base_url = "https://canvas.example.edu"
+canvas_term_ids = "117"
+google_domain   = "example.edu"
+
+# grades_enabled   = false            # student records: read the README first
+# google_auth_mode = "refresh-token"  # "service-account" once the Shared Drive test passes
+# alert_notification_channels = ["projects/univ-canvas-exporter/notificationChannels/123"]
