@@ -32,11 +32,26 @@ export interface StateStore {
   getDrive(canvasUserId: number): Promise<DriveRecord | undefined>;
   putDrive(canvasUserId: number, rec: DriveRecord): Promise<void>;
   recordRun(rec: RunRecord): Promise<void>;
+  /** Take an exclusive lease on `key` for `ttlSec`; false if someone else holds an unexpired one. */
+  acquireLease(key: string, ttlSec: number, holder: string): Promise<boolean>;
+  /** Release the lease if `holder` still owns it. */
+  releaseLease(key: string, holder: string): Promise<void>;
 }
 
 export class MemoryState implements StateStore {
   readonly drives = new Map<number, DriveRecord>();
   readonly runs: RunRecord[] = [];
+  readonly leases = new Map<string, { holder: string; expires: number }>();
+  constructor(private readonly now: () => number = Date.now) {}
+  async acquireLease(key: string, ttlSec: number, holder: string) {
+    const l = this.leases.get(key);
+    if (l && l.holder !== holder && l.expires > this.now()) return false;
+    this.leases.set(key, { holder, expires: this.now() + ttlSec * 1000 });
+    return true;
+  }
+  async releaseLease(key: string, holder: string) {
+    if (this.leases.get(key)?.holder === holder) this.leases.delete(key);
+  }
   async getDrive(id: number) {
     return this.drives.get(id);
   }
@@ -87,5 +102,25 @@ export class FirestoreState implements StateStore {
     await this.db
       .doc(`runs/${rec.courseId}_${rec.runId}`)
       .set({ courseId: rec.courseId, runId: rec.runId, ...definedFields(rec), updatedAt: new Date(this.now()) }, { merge: true });
+  }
+
+  /** leases/{key}: read-check-write in a transaction, so two attempts can't both win. */
+  async acquireLease(key: string, ttlSec: number, holder: string): Promise<boolean> {
+    const ref = this.db.doc(`leases/${key}`);
+    return this.db.runTransaction(async (tx) => {
+      const cur = (await tx.get(ref)).data() as { holder?: string; expires?: number } | undefined;
+      const now = this.now();
+      if (cur?.holder && cur.holder !== holder && (cur.expires ?? 0) > now) return false;
+      tx.set(ref, { holder, expires: now + ttlSec * 1000 });
+      return true;
+    });
+  }
+
+  async releaseLease(key: string, holder: string): Promise<void> {
+    const ref = this.db.doc(`leases/${key}`);
+    await this.db.runTransaction(async (tx) => {
+      const cur = (await tx.get(ref)).data() as { holder?: string } | undefined;
+      if (cur?.holder === holder) tx.delete(ref);
+    });
   }
 }

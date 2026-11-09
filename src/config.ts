@@ -38,6 +38,8 @@ export interface PipelineConfig {
   startsPerMinute: number;
   /** Also store a gradebook CSV next to each export (student records; off by default). */
   grades: boolean;
+  /** Lease on a transfer/grades step; must exceed the request timeout. */
+  leaseSec: number;
 }
 
 /** Where this service runs and how it reaches its own queues and database. */
@@ -136,6 +138,7 @@ export function loadPipelineConfig(env: Env = process.env): PipelineConfig {
     exportTimeoutSec: int(env, 'EXPORT_TIMEOUT_SEC', 6 * 3600, 600, 48 * 3600),
     startsPerMinute: int(env, 'STARTS_PER_MINUTE', 10, 1, 600),
     grades: bool(env, 'GRADES_ENABLED', false),
+    leaseSec: int(env, 'LEASE_SEC', 2100, 60, 6 * 3600),
   };
 }
 

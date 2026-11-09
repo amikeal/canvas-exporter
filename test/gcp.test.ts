@@ -2,7 +2,7 @@ import type { Firestore } from '@google-cloud/firestore';
 import { describe, expect, it } from 'vitest';
 import type { Job } from '../src/pipeline.js';
 import { CloudTasksQueue, taskId, type CloudTasksConfig } from '../src/queue.js';
-import { FirestoreState } from '../src/state.js';
+import { FirestoreState, MemoryState } from '../src/state.js';
 import { fakeHttp, json } from './helpers.js';
 
 const course = { id: 9, name: 'Digital Ethics', code: 'ETH 101', term: 'Fall 2026' };
@@ -72,13 +72,23 @@ describe('CloudTasksQueue', () => {
 /** Just enough of the Firestore client for FirestoreState. */
 function fakeFirestore() {
   const docs = new Map<string, Record<string, unknown>>();
+  type Ref = { path: string };
+  const snap = (path: string) => ({ exists: docs.has(path), data: () => docs.get(path) });
   const db = {
     doc: (path: string) => ({
-      get: async () => ({ exists: docs.has(path), data: () => docs.get(path) }),
+      path,
+      get: async () => snap(path),
       set: async (data: Record<string, unknown>, opts?: { merge?: boolean }) => {
         docs.set(path, opts?.merge ? { ...docs.get(path), ...data } : data);
       },
     }),
+    // Serial fake: enough to check the read-check-write logic, not Firestore's concurrency control.
+    runTransaction: async <T>(fn: (tx: unknown) => Promise<T>) =>
+      fn({
+        get: async (r: Ref) => snap(r.path),
+        set: (r: Ref, data: Record<string, unknown>) => docs.set(r.path, data),
+        delete: (r: Ref) => docs.delete(r.path),
+      }),
   };
   return { docs, db: db as unknown as Firestore };
 }
@@ -94,5 +104,24 @@ describe('FirestoreState', () => {
     await s.recordRun({ courseId: 9, runId: 'r1', status: 'stored', bytes: 10, recipients: ['a@example.edu'] });
     await s.recordRun({ courseId: 9, runId: 'r1', grades: 'stored' });
     expect(docs.get('runs/9_r1')).toMatchObject({ courseId: 9, runId: 'r1', status: 'stored', bytes: 10, grades: 'stored', recipients: ['a@example.edu'] });
+  });
+});
+
+describe('leases', () => {
+  it.each([
+    ['MemoryState', (now: () => number) => new MemoryState(now)],
+    ['FirestoreState', (now: () => number) => new FirestoreState(fakeFirestore().db, now)],
+  ])('%s: exclusive until released or expired; re-entrant for the same holder', async (_name, make) => {
+    let now = 0;
+    const s = make(() => now);
+    expect(await s.acquireLease('k', 60, 'a')).toBe(true);
+    expect(await s.acquireLease('k', 60, 'b')).toBe(false);
+    expect(await s.acquireLease('k', 60, 'a')).toBe(true);
+    await s.releaseLease('k', 'b'); // not the holder: no effect
+    expect(await s.acquireLease('k', 60, 'b')).toBe(false);
+    now = 61_000;
+    expect(await s.acquireLease('k', 60, 'b')).toBe(true); // a's lease expired
+    await s.releaseLease('k', 'b');
+    expect(await s.acquireLease('k', 60, 'c')).toBe(true);
   });
 });

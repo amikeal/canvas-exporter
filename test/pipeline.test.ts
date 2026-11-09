@@ -152,6 +152,21 @@ describe('transfer', () => {
     expect(await readdir(folder)).toEqual([]);
   });
 
+  it('backs off while another attempt holds the lease, and releases it afterwards (also on failure)', async () => {
+    await state.acquireLease('9-77-export', 600, 'other-attempt');
+    await expect(handleJob(transferJob, deps)).rejects.toThrow(/another attempt is still working on 9-77-export/);
+    expect(canvas.downloads).toBe(0);
+
+    await state.releaseLease('9-77-export', 'other-attempt');
+    await handleJob(transferJob, deps);
+    expect(canvas.downloads).toBe(1);
+    expect(state.leases.size).toBe(0);
+
+    canvas.payload = new TextEncoder().encode('not a zip');
+    await expect(handleJob({ ...transferJob, exportId: 78 }, deps)).rejects.toThrow(/not a ZIP/);
+    expect(state.leases.size).toBe(0);
+  });
+
   it('records courses with no mappable teacher and stores nothing', async () => {
     canvas.teachers = [{ userId: 3, name: 'No Login', sectionLimited: false }];
     await handleJob(transferJob, deps);

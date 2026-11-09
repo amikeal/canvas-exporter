@@ -8,6 +8,7 @@
 //   grades    -> (GRADES_ENABLED) gradebook CSV next to the export, for teachers
 //                who can see the whole roster in Canvas
 
+import { randomUUID } from 'node:crypto';
 import type { CanvasApi } from './canvas.js';
 import type { PipelineConfig } from './config.js';
 import { buildGradebookCsv } from './gradebook.js';
@@ -148,6 +149,12 @@ async function transfer(job: Extract<Job, { stage: 'transfer' }>, deps: Pipeline
     await deps.state.recordRun({ ...base, status: 'no-recipients', detail: 'no teacher could be mapped to a Google account' });
     return;
   }
+  await withLease(deps, `${course.id}-${exportId}-export`, () => storeExport(job, deps, recipients));
+}
+
+async function storeExport(job: Extract<Job, { stage: 'transfer' }>, deps: PipelineDeps, recipients: Recipient[]): Promise<void> {
+  const { course, exportId } = job;
+  const base = { courseId: course.id, runId: job.runId, exportId };
 
   // Fresh export record: attachment URLs are short-lived signed links.
   const exp = await deps.canvas.getExport(course.id, exportId);
@@ -219,6 +226,12 @@ async function grades(job: Extract<Job, { stage: 'grades' }>, deps: PipelineDeps
     await deps.state.recordRun({ ...base, grades: 'withheld', gradesDetail });
     return;
   }
+  await withLease(deps, `${course.id}-${exportId}-grades`, () => storeGrades(job, deps, recipients, withheld));
+}
+
+async function storeGrades(job: Extract<Job, { stage: 'grades' }>, deps: PipelineDeps, recipients: Recipient[], withheld: number): Promise<void> {
+  const { course, exportId } = job;
+  const base = { courseId: course.id, runId: job.runId, exportId };
 
   const name = gradesFileName(exportId, new Date(job.exportedAt));
   const path = courseFolderPath(course);
@@ -262,6 +275,27 @@ async function grades(job: Extract<Job, { stage: 'grades' }>, deps: PipelineDeps
   const gradesDetail = withheld ? `withheld from ${withheld} section-limited teacher(s)` : undefined;
   await deps.state.recordRun({ ...base, grades: 'stored', gradesDetail });
   deps.log.info('grades stored', { ...base, recipients: recipients.length, withheld, pruned, ...counts });
+}
+
+/** Thrown while another attempt holds the lease; the queue retries later. */
+export class LeaseBusyError extends Error {}
+
+/**
+ * Run `fn` while holding a short exclusive lease on `key`. A queue task whose
+ * deadline passed can be retried while the first attempt is still uploading;
+ * the lease makes the retry back off instead of storing a second copy. The
+ * lease outlives the request timeout, so a crashed holder only blocks until it expires.
+ */
+async function withLease(deps: PipelineDeps, key: string, fn: () => Promise<void>): Promise<void> {
+  const holder = randomUUID();
+  if (!(await deps.state.acquireLease(key, deps.config.leaseSec, holder))) {
+    throw new LeaseBusyError(`another attempt is still working on ${key}`);
+  }
+  try {
+    await fn();
+  } finally {
+    await deps.state.releaseLease(key, holder).catch((e) => deps.log.warn('lease release failed', { key, error: (e as Error).message }));
+  }
 }
 
 /**
